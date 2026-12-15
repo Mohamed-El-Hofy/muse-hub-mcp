@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: muse-relay-mcp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: MUSE_RELAY_TRANSPORT
+        value: http
+      - key: MUSE_RELAY_API_TOKEN
+        generateValue: true
+      - key: MUSE_RELAY_DATA_DIR
+        value: /tmp/muse-relay-data

@@ -1,3 +1,3 @@
-"""Multi-account Meta Muse (muse.ai) orchestration MCP server."""
+"""Cloud Remote Relay MCP Server for direct Meta Muse-to-Muse communication."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

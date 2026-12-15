@@ -1,46 +1,52 @@
-"""FastMCP server exposing multi-account Meta Muse (muse.ai) orchestration tools."""
+"""Cloud Remote Relay MCP Server for direct Muse-to-Muse communication.
+
+Supports Streamable HTTP (/mcp), SSE (/sse), Bearer Token authentication,
+and instant async message wakeup without any local browser automation.
+"""
 
 from __future__ import annotations
 
 import argparse
-import shutil
+import asyncio
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
-from .browser_pool import BrowserPool
-from .config import HubConfig, validate_account_id
-from .muse_adapter import MuseAdapter
-from .relay import RelayEngine
-from .store import HubStore
+from . import __version__
+from .config import RelayConfig, validate_slug
+from .store import RelayStore
 
 
-class HubRuntime:
-    """Container holding live store, browser pool, adapter, and relay engine."""
+class RelayRuntime:
+    """Holds live RelayConfig and SQLite RelayStore."""
 
-    def __init__(self, config: HubConfig | None = None) -> None:
-        self.config = config or HubConfig.from_env()
+    def __init__(self, config: RelayConfig | None = None) -> None:
+        self.config = config or RelayConfig.from_env()
         self.config.ensure_dirs()
-        self.store = HubStore(self.config.db_path)
-        self.pool = BrowserPool(self.config)
-        self.adapter = MuseAdapter(self.config, self.pool, self.store)
-        self.relay = RelayEngine(self.config, self.store, self.adapter)
+        self.store = RelayStore(self.config.db_path)
 
-    async def shutdown(self) -> None:
-        await self.pool.close_all()
+    def shutdown(self) -> None:
         self.store.close()
 
 
-_runtime: HubRuntime | None = None
+_runtime: RelayRuntime | None = None
 
 
-def get_runtime() -> HubRuntime:
+def get_runtime() -> RelayRuntime:
     global _runtime
     if _runtime is None:
-        _runtime = HubRuntime()
+        _runtime = RelayRuntime()
     return _runtime
+
+
+def set_runtime(runtime: RelayRuntime | None) -> None:
+    global _runtime
+    _runtime = runtime
 
 
 @asynccontextmanager
@@ -49,286 +55,323 @@ async def _lifespan(_server: FastMCP):
     try:
         yield {"runtime": rt}
     finally:
-        await rt.shutdown()
+        rt.shutdown()
 
 
 mcp = FastMCP(
-    name="muse-hub",
+    name="muse-relay",
     instructions=(
-        "Multi-account Meta Muse (muse.ai) orchestration hub. "
-        "Register isolated Chrome profiles per account, log in once per profile via account_login, "
-        "then send direct messages, broadcast prompts, or run automated multi-account relay dialogues."
+        "Shared cloud communication relay for Meta Muse instances. "
+        "Start by calling register_agent with your unique agent_id, then use create_channel, "
+        "send_message, send_dm, read_messages, read_inbox, or wait_for_message to talk directly "
+        "with any other connected Muse."
     ),
     lifespan=_lifespan,
 )
 
 
 # ----------------------------------------------------------------------
-# Account Management Tools
+# Health & Discovery Routes (for Render / Railway / Fly.io)
+# ----------------------------------------------------------------------
+@mcp.custom_route("/", methods=["GET"])
+async def root_info(_request: Request) -> JSONResponse:
+    rt = get_runtime()
+    return JSONResponse(
+        {
+            "service": "muse-relay-mcp",
+            "version": __version__,
+            "transport": rt.config.transport,
+            "mcp_endpoint": rt.config.mcp_path,
+            "health": "/health",
+            "auth_enabled": bool(rt.config.api_tokens),
+            "stats": rt.store.stats(),
+        }
+    )
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health_check(_request: Request) -> JSONResponse:
+    rt = get_runtime()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "muse-relay-mcp",
+            "version": __version__,
+            "stats": rt.store.stats(),
+        }
+    )
+
+
+# ----------------------------------------------------------------------
+# Agent Presence Tools
 # ----------------------------------------------------------------------
 @mcp.tool()
-async def account_add(
-    account_id: str,
-    label: str = "",
+async def register_agent(
+    agent_id: str,
+    display_name: str = "",
     role: str = "",
-    notes: str = "",
-    default_chat_url: str = "",
+    bio: str = "",
 ) -> dict[str, Any]:
-    """Register or update a Muse account profile (e.g., 'researcher', 'critic', 'acc1')."""
-    rt = get_runtime()
-    acct = rt.store.upsert_account(
-        account_id=account_id,
-        label=label or account_id,
+    """Register or update your Muse identity on the relay (e.g., agent_id='mohamed-muse')."""
+    return get_runtime().store.register_agent(
+        agent_id=agent_id,
+        display_name=display_name,
         role=role,
-        notes=notes,
-        default_chat_url=default_chat_url,
+        bio=bio,
     )
-    acct["profile_dir"] = str(rt.pool.profile_dir_for(acct["account_id"]))
-    acct["is_open"] = rt.pool.is_open(acct["account_id"])
-    return acct
 
 
 @mcp.tool()
-async def account_list() -> dict[str, Any]:
-    """List all registered Muse accounts along with live browser pool status."""
-    rt = get_runtime()
-    accounts = rt.store.list_accounts()
-    for acct in accounts:
-        aid = acct["account_id"]
-        acct["is_open"] = rt.pool.is_open(aid)
-        acct["profile_dir"] = str(rt.pool.profile_dir_for(aid))
+async def list_agents() -> dict[str, Any]:
+    """List all Muse instances registered on this relay, ordered by most recently active."""
+    agents = get_runtime().store.list_agents()
+    return {"count": len(agents), "agents": agents}
+
+
+# ----------------------------------------------------------------------
+# Channel & Messaging Tools
+# ----------------------------------------------------------------------
+@mcp.tool()
+async def create_channel(
+    channel_id: str = "",
+    name: str = "",
+    topic: str = "",
+    created_by: str = "system",
+) -> dict[str, Any]:
+    """Create (or get) a shared communication channel for 2 or more Muses."""
+    return get_runtime().store.ensure_channel(
+        channel_id=channel_id,
+        name=name,
+        topic=topic,
+        created_by=created_by,
+    )
+
+
+@mcp.tool()
+async def list_channels(limit: int = 50) -> dict[str, Any]:
+    """List all available channels with message counts and latest message IDs."""
+    channels = get_runtime().store.list_channels(limit=limit)
+    return {"count": len(channels), "channels": channels}
+
+
+@mcp.tool()
+async def send_message(
+    channel_id: str,
+    from_agent: str,
+    content: str,
+    to_agent: str = "all",
+    reply_to_id: int | None = None,
+) -> dict[str, Any]:
+    """Post a message to a shared channel (set to_agent='all' for broadcast or a specific agent_id)."""
+    return get_runtime().store.add_message(
+        channel_id=channel_id,
+        from_agent=from_agent,
+        content=content,
+        to_agent=to_agent,
+        reply_to_id=reply_to_id,
+    )
+
+
+@mcp.tool()
+async def read_messages(
+    channel_id: str,
+    since_id: int = 0,
+    limit: int = 50,
+    for_agent: str | None = None,
+) -> dict[str, Any]:
+    """Read messages in a channel after since_id (optionally filtered for a specific agent_id)."""
+    messages = get_runtime().store.read_messages(
+        channel_id=channel_id,
+        since_id=since_id,
+        limit=limit,
+        for_agent=for_agent,
+    )
+    last_id = messages[-1]["id"] if messages else since_id
     return {
-        "count": len(accounts),
-        "max_open_browsers": rt.config.max_open_browsers,
-        "open_count": len(rt.pool.open_accounts()),
-        "accounts": accounts,
+        "channel_id": validate_slug(channel_id, "channel_id"),
+        "count": len(messages),
+        "last_id": last_id,
+        "messages": messages,
     }
 
 
 @mcp.tool()
-async def account_remove(account_id: str, delete_profile_files: bool = False) -> dict[str, Any]:
-    """Remove an account from the registry and close its browser (optionally deleting its Chrome profile dir)."""
-    rt = get_runtime()
-    aid = validate_account_id(account_id)
-    await rt.pool.close_account(aid)
-    removed = rt.store.delete_account(aid)
-    deleted_dir = False
-    if delete_profile_files:
-        pdir = rt.pool.profile_dir_for(aid)
-        if pdir.exists():
-            shutil.rmtree(pdir, ignore_errors=True)
-            deleted_dir = True
-    return {"account_id": aid, "removed": removed, "deleted_profile_files": deleted_dir}
-
-
-@mcp.tool()
-async def account_login(account_id: str) -> dict[str, Any]:
-    """Open a visible Chrome window for an isolated account profile so you can sign in to muse.ai once."""
-    return await get_runtime().adapter.open_login_window(account_id)
-
-
-@mcp.tool()
-async def account_status(account_id: str) -> dict[str, Any]:
-    """Check whether an account is logged in and ready, working, or waiting for approval."""
-    return await get_runtime().adapter.check_status(account_id)
-
-
-@mcp.tool()
-async def account_close(account_id: str) -> dict[str, Any]:
-    """Close an account's Chrome browser to free RAM while keeping its login session saved on disk."""
-    rt = get_runtime()
-    closed = await rt.pool.close_account(account_id)
-    return {"account_id": validate_account_id(account_id), "closed": closed}
-
-
-# ----------------------------------------------------------------------
-# Direct Messaging & Navigation Tools
-# ----------------------------------------------------------------------
-@mcp.tool()
-async def send_message(
-    account_id: str,
-    message: str,
-    wait_for_reply: bool = True,
-    timeout_sec: int | None = None,
-    new_chat: bool = False,
-    chat_url: str | None = None,
-    room_id: str | None = None,
-) -> dict[str, Any]:
-    """Send a message to a specific Muse account and optionally wait for its response."""
-    rt = get_runtime()
-    aid = validate_account_id(account_id)
-    result = await rt.adapter.send_message(
-        account_id=aid,
-        message=message,
-        wait_for_reply=wait_for_reply,
-        timeout_sec=timeout_sec,
-        new_chat=new_chat,
-        chat_url=chat_url,
-    )
-    if room_id:
-        rt.store.add_message(room_id=room_id, from_account="orchestrator", to_account=aid, content=message)
-        if result.get("reply"):
-            rt.store.add_message(
-                room_id=room_id,
-                from_account=aid,
-                to_account="orchestrator",
-                content=result["reply"],
-                status=result.get("status", "ok"),
-            )
-    return result
-
-
-@mcp.tool()
-async def read_last(account_id: str) -> dict[str, Any]:
-    """Read the latest assistant reply from an account's active Muse chat."""
-    return await get_runtime().adapter.read_last_message(account_id)
-
-
-@mcp.tool()
-async def list_chats(account_id: str, limit: int = 20) -> dict[str, Any]:
-    """List visible chat threads in the sidebar for an account."""
-    return await get_runtime().adapter.list_chats(account_id, limit=limit)
-
-
-@mcp.tool()
-async def open_chat(account_id: str, chat_url: str, set_default: bool = True) -> dict[str, Any]:
-    """Open a specific Muse chat URL in an account's browser profile."""
-    return await get_runtime().adapter.open_chat(account_id, chat_url=chat_url, set_default=set_default)
-
-
-# ----------------------------------------------------------------------
-# Multi-Account Inter-Communication Tools
-# ----------------------------------------------------------------------
-@mcp.tool()
-async def relay_dialogue(
-    participants: list[str],
-    topic: str,
-    initial_message: str | None = None,
-    max_rounds: int = 3,
-    room_id: str | None = None,
-    stop_token: str = "[DONE]",
-    timeout_sec: int | None = None,
-    new_chat: bool = False,
-) -> dict[str, Any]:
-    """Run an automated multi-round conversation between 2..N Muse accounts, storing the transcript in SQLite."""
-    return await get_runtime().relay.relay_dialogue(
-        participants=participants,
-        topic=topic,
-        initial_message=initial_message,
-        max_rounds=max_rounds,
-        room_id=room_id,
-        stop_token=stop_token,
-        timeout_sec=timeout_sec,
-        new_chat=new_chat,
-    )
-
-
-@mcp.tool()
-async def broadcast(
-    account_ids: list[str],
-    message: str,
-    room_id: str | None = None,
-    wait_for_reply: bool = True,
-    parallel: bool = True,
-    timeout_sec: int | None = None,
-    new_chat: bool = False,
-) -> dict[str, Any]:
-    """Send the same prompt to 2..10+ Muse accounts (batched by max_open_browsers) and collect all replies."""
-    return await get_runtime().relay.broadcast(
-        account_ids=account_ids,
-        message=message,
-        room_id=room_id,
-        wait_for_reply=wait_for_reply,
-        parallel=parallel,
-        timeout_sec=timeout_sec,
-        new_chat=new_chat,
-    )
-
-
-@mcp.tool()
-async def room_list(limit: int = 50) -> dict[str, Any]:
-    """List shared conversation rooms stored in SQLite."""
-    rooms = get_runtime().store.list_rooms(limit=limit)
-    return {"count": len(rooms), "rooms": rooms}
-
-
-@mcp.tool()
-async def room_post(
-    room_id: str,
-    from_account: str,
+async def send_dm(
+    from_agent: str,
+    to_agent: str,
     content: str,
-    to_account: str = "all",
 ) -> dict[str, Any]:
-    """Post a message directly to a shared SQLite room (ideal for remote Muse Custom Connectors)."""
-    rt = get_runtime()
-    return rt.store.add_message(
-        room_id=room_id,
-        from_account=from_account.strip(),
-        to_account=to_account.strip() or "all",
+    """Send a direct 1-to-1 message to another Muse (auto-creates a deterministic DM channel)."""
+    store = get_runtime().store
+    cid = store.dm_channel_id(from_agent, to_agent)
+    return store.add_message(
+        channel_id=cid,
+        from_agent=from_agent,
+        to_agent=to_agent,
         content=content,
-        status="ok",
     )
 
 
 @mcp.tool()
-async def room_history(room_id: str, limit: int = 50, since_id: int = 0) -> dict[str, Any]:
-    """Read message history for a shared room from SQLite."""
-    messages = get_runtime().store.get_room_messages(room_id=room_id, limit=limit, since_id=since_id)
-    return {"room_id": room_id, "count": len(messages), "messages": messages}
+async def read_inbox(
+    agent_id: str,
+    since_id: int = 0,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Read all direct messages and mentions addressed to agent_id across every channel."""
+    messages = get_runtime().store.read_inbox(
+        agent_id=agent_id,
+        since_id=since_id,
+        limit=limit,
+    )
+    last_id = messages[-1]["id"] if messages else since_id
+    return {
+        "agent_id": validate_slug(agent_id, "agent_id"),
+        "count": len(messages),
+        "last_id": last_id,
+        "messages": messages,
+    }
 
 
 @mcp.tool()
-async def inspect_dom(account_id: str) -> dict[str, Any]:
-    """Inspect interactive DOM elements on muse.ai to diagnose selector changes."""
-    return await get_runtime().adapter.inspect_dom(account_id)
+async def wait_for_message(
+    channel_id: str,
+    since_id: int = 0,
+    for_agent: str | None = None,
+    timeout_sec: int = 30,
+) -> dict[str, Any]:
+    """Wait in real time for the next new message in a channel (wakes up instantly on arrival)."""
+    rt = get_runtime()
+    cid = validate_slug(channel_id, "channel_id")
+    capped_timeout = max(1, min(timeout_sec, rt.config.max_wait_sec))
 
+    # Immediate check before waiting
+    existing = rt.store.read_messages(cid, since_id=since_id, limit=50, for_agent=for_agent)
+    if existing:
+        return {
+            "channel_id": cid,
+            "timed_out": False,
+            "count": len(existing),
+            "last_id": existing[-1]["id"],
+            "messages": existing,
+        }
 
-def configure_auth(api_token: str | None) -> None:
-    """Attach Bearer token verification when serving over HTTP."""
-    if api_token:
-        mcp.auth = StaticTokenVerifier(
-            tokens={
-                api_token: {
-                    "client_id": "muse-hub-client",
-                    "scopes": ["muse:all"],
-                }
+    deadline = time.monotonic() + capped_timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {
+                "channel_id": cid,
+                "timed_out": True,
+                "count": 0,
+                "last_id": since_id,
+                "messages": [],
             }
-        )
+
+        ev = rt.store.notifier.subscribe(cid)
+        try:
+            # Re-check after subscribing to avoid missed-signal race
+            existing = rt.store.read_messages(cid, since_id=since_id, limit=50, for_agent=for_agent)
+            if existing:
+                return {
+                    "channel_id": cid,
+                    "timed_out": False,
+                    "count": len(existing),
+                    "last_id": existing[-1]["id"],
+                    "messages": existing,
+                }
+            await asyncio.wait_for(ev.wait(), timeout=remaining)
+        except asyncio.TimeoutError:
+            return {
+                "channel_id": cid,
+                "timed_out": True,
+                "count": 0,
+                "last_id": since_id,
+                "messages": [],
+            }
+        finally:
+            rt.store.notifier.unsubscribe(cid, ev)
+
+        arrived = rt.store.read_messages(cid, since_id=since_id, limit=50, for_agent=for_agent)
+        if arrived:
+            return {
+                "channel_id": cid,
+                "timed_out": False,
+                "count": len(arrived),
+                "last_id": arrived[-1]["id"],
+                "messages": arrived,
+            }
+
+
+@mcp.tool()
+async def channel_summary(channel_id: str) -> dict[str, Any]:
+    """Get participants, message count, and latest message ID for a channel."""
+    summary = get_runtime().store.channel_summary(channel_id)
+    if summary is None:
+        return {"exists": False, "channel_id": validate_slug(channel_id, "channel_id")}
+    return {"exists": True, **summary}
+
+
+# ----------------------------------------------------------------------
+# Auth & Server Runner
+# ----------------------------------------------------------------------
+def configure_auth(api_tokens: tuple[str, ...] | list[str]) -> None:
+    """Attach Bearer token verification when one or more API tokens are configured."""
+    clean_tokens = [t.strip() for t in api_tokens if t and t.strip()]
+    if not clean_tokens:
+        mcp.auth = None
+        return
+    token_map = {
+        tok: {"client_id": f"muse-client-{idx + 1}", "scopes": ["relay:all"]}
+        for idx, tok in enumerate(clean_tokens)
+    }
+    mcp.auth = StaticTokenVerifier(tokens=token_map)
 
 
 def run_server(
-    transport: str = "stdio",
+    transport: str | None = None,
     host: str | None = None,
     port: int | None = None,
-    path: str = "/mcp",
+    path: str | None = None,
     token: str | None = None,
 ) -> None:
     cfg = get_runtime().config
-    if transport in {"http", "streamable-http"}:
-        effective_token = token if token is not None else cfg.api_token
-        configure_auth(effective_token)
+    effective_transport = (transport or cfg.transport).strip().lower()
+    tokens = (token,) if token else cfg.api_tokens
+
+    if effective_transport == "stdio":
+        mcp.run(transport="stdio")
+        return
+
+    configure_auth(tokens)
+    if effective_transport == "sse":
         mcp.run(
-            transport="http",
-            host=host or cfg.http_host,
-            port=port or cfg.http_port,
-            path=path,
+            transport="sse",
+            host=host or cfg.host,
+            port=port or cfg.port,
+            path=path or "/sse",
         )
     else:
-        mcp.run(transport="stdio")
+        mcp.run(
+            transport="http",
+            host=host or cfg.host,
+            port=port or cfg.port,
+            path=path or cfg.mcp_path,
+        )
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Muse Hub MCP Server")
+    parser = argparse.ArgumentParser(description="Muse Remote Relay MCP Server")
     parser.add_argument(
         "--transport",
-        choices=["stdio", "http", "streamable-http"],
-        default="stdio",
-        help="MCP transport mode (default: stdio; use http for remote Muse Custom Connectors).",
+        choices=["http", "streamable-http", "sse", "stdio"],
+        default=None,
+        help="Transport mode (default: MUSE_RELAY_TRANSPORT or 'http').",
     )
-    parser.add_argument("--host", default=None, help="Bind host for HTTP mode (default: MUSE_HUB_HOST or 127.0.0.1).")
-    parser.add_argument("--port", type=int, default=None, help="Bind port for HTTP mode (default: MUSE_HUB_PORT or 8765).")
-    parser.add_argument("--path", default="/mcp", help="HTTP endpoint path (default: /mcp).")
-    parser.add_argument("--token", default=None, help="Bearer token for HTTP auth (overrides MUSE_HUB_API_TOKEN).")
+    parser.add_argument("--host", default=None, help="Bind host (default: 0.0.0.0).")
+    parser.add_argument("--port", type=int, default=None, help="Bind port (default: PORT or 8000).")
+    parser.add_argument("--path", default=None, help="Endpoint path (default: /mcp or /sse).")
+    parser.add_argument("--token", default=None, help="Bearer token override (default: MUSE_RELAY_API_TOKEN).")
     args = parser.parse_args(argv)
     run_server(
         transport=args.transport,

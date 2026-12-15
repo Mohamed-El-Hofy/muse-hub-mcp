@@ -1,8 +1,8 @@
-"""SQLite persistence for accounts, rooms, messages, and relay runs."""
+"""SQLite storage and real-time async notification bus for Muse-to-Muse relay channels."""
 
 from __future__ import annotations
 
-import json
+import asyncio
 import sqlite3
 import threading
 import uuid
@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import validate_account_id
+from .config import validate_slug
 
 
 def _utc_now() -> str:
@@ -21,57 +21,64 @@ SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE IF NOT EXISTS accounts (
-    account_id TEXT PRIMARY KEY,
-    label TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT '',
-    notes TEXT NOT NULL DEFAULT '',
-    default_chat_url TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS rooms (
-    room_id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    topic TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    last_seen TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS relay_runs (
-    run_id TEXT PRIMARY KEY,
-    room_id TEXT NOT NULL,
-    participants_json TEXT NOT NULL,
-    topic TEXT NOT NULL,
-    max_rounds INTEGER NOT NULL,
-    current_round INTEGER NOT NULL DEFAULT 0,
-    stop_token TEXT NOT NULL DEFAULT '[DONE]',
-    status TEXT NOT NULL DEFAULT 'running',
-    created_at TEXT NOT NULL,
-    finished_at TEXT,
-    FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS channels (
+    channel_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'system',
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    room_id TEXT NOT NULL,
-    relay_run_id TEXT,
-    round_num INTEGER NOT NULL DEFAULT 0,
-    from_account TEXT NOT NULL,
-    to_account TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    from_agent TEXT NOT NULL,
+    to_agent TEXT NOT NULL DEFAULT 'all',
     content TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'ok',
+    reply_to_id INTEGER,
     created_at TEXT NOT NULL,
-    FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+    FOREIGN KEY (channel_id) REFERENCES channels(channel_id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_messages_room_id ON messages(room_id, id);
-CREATE INDEX IF NOT EXISTS idx_messages_relay_run ON messages(relay_run_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_to_agent ON messages(to_agent, id);
 """
 
 
-class HubStore:
-    """Thread-safe SQLite storage for multi-account Muse orchestration."""
+class ChannelNotifier:
+    """In-memory asyncio event bus that wakes up waiting Muse clients the instant a message arrives."""
+
+    def __init__(self) -> None:
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+
+    def subscribe(self, channel_id: str) -> asyncio.Event:
+        ev = asyncio.Event()
+        self._waiters.setdefault(channel_id, set()).add(ev)
+        return ev
+
+    def unsubscribe(self, channel_id: str, ev: asyncio.Event) -> None:
+        waiters = self._waiters.get(channel_id)
+        if waiters:
+            waiters.discard(ev)
+            if not waiters:
+                self._waiters.pop(channel_id, None)
+
+    def notify(self, channel_id: str) -> None:
+        for ev in list(self._waiters.get(channel_id, ())):
+            ev.set()
+
+
+class RelayStore:
+    """Thread-safe SQLite store for agents, channels, direct messages, and room history."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -79,6 +86,7 @@ class HubStore:
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self.notifier = ChannelNotifier()
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
             self._conn.commit()
@@ -88,35 +96,33 @@ class HubStore:
             self._conn.close()
 
     # ------------------------------------------------------------------
-    # Accounts
+    # Agents
     # ------------------------------------------------------------------
-    def upsert_account(
+    def register_agent(
         self,
-        account_id: str,
-        label: str | None = None,
+        agent_id: str,
+        display_name: str = "",
         role: str = "",
-        notes: str = "",
-        default_chat_url: str = "",
+        bio: str = "",
     ) -> dict[str, Any]:
-        aid = validate_account_id(account_id)
+        aid = validate_slug(agent_id, "agent_id")
         now = _utc_now()
-        display_label = (label or aid).strip()
+        name = (display_name or aid).strip()
         with self._lock:
             existing = self._conn.execute(
-                "SELECT * FROM accounts WHERE account_id = ?", (aid,)
+                "SELECT * FROM agents WHERE agent_id = ?", (aid,)
             ).fetchone()
             if existing:
                 self._conn.execute(
                     """
-                    UPDATE accounts
-                    SET label = ?, role = ?, notes = ?, default_chat_url = ?, updated_at = ?
-                    WHERE account_id = ?
+                    UPDATE agents
+                    SET display_name = ?, role = ?, bio = ?, last_seen = ?
+                    WHERE agent_id = ?
                     """,
                     (
-                        display_label,
+                        name if display_name else existing["display_name"],
                         role if role != "" else existing["role"],
-                        notes if notes != "" else existing["notes"],
-                        default_chat_url if default_chat_url != "" else existing["default_chat_url"],
+                        bio if bio != "" else existing["bio"],
                         now,
                         aid,
                     ),
@@ -124,180 +130,218 @@ class HubStore:
             else:
                 self._conn.execute(
                     """
-                    INSERT INTO accounts
-                        (account_id, label, role, notes, default_chat_url, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO agents (agent_id, display_name, role, bio, last_seen, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (aid, display_label, role, notes, default_chat_url, now, now),
+                    (aid, name, role, bio, now, now),
                 )
             self._conn.commit()
             row = self._conn.execute(
-                "SELECT * FROM accounts WHERE account_id = ?", (aid,)
+                "SELECT * FROM agents WHERE agent_id = ?", (aid,)
             ).fetchone()
             return dict(row)
 
-    def get_account(self, account_id: str) -> dict[str, Any] | None:
-        aid = validate_account_id(account_id)
+    def touch_agent(self, agent_id: str) -> None:
+        aid = validate_slug(agent_id, "agent_id")
+        now = _utc_now()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM accounts WHERE account_id = ?", (aid,)
+            existing = self._conn.execute(
+                "SELECT agent_id FROM agents WHERE agent_id = ?", (aid,)
             ).fetchone()
-            return dict(row) if row else None
+            if existing:
+                self._conn.execute(
+                    "UPDATE agents SET last_seen = ? WHERE agent_id = ?", (now, aid)
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO agents (agent_id, display_name, role, bio, last_seen, created_at)
+                    VALUES (?, ?, '', '', ?, ?)
+                    """,
+                    (aid, aid, now, now),
+                )
+            self._conn.commit()
 
-    def list_accounts(self) -> list[dict[str, Any]]:
+    def list_agents(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM accounts ORDER BY created_at ASC"
+                "SELECT * FROM agents ORDER BY last_seen DESC"
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def delete_account(self, account_id: str) -> bool:
-        aid = validate_account_id(account_id)
-        with self._lock:
-            cur = self._conn.execute("DELETE FROM accounts WHERE account_id = ?", (aid,))
-            self._conn.commit()
-            return cur.rowcount > 0
-
-    def update_account_chat_url(self, account_id: str, chat_url: str) -> None:
-        aid = validate_account_id(account_id)
-        with self._lock:
-            self._conn.execute(
-                "UPDATE accounts SET default_chat_url = ?, updated_at = ? WHERE account_id = ?",
-                (chat_url, _utc_now(), aid),
-            )
-            self._conn.commit()
-
     # ------------------------------------------------------------------
-    # Rooms & Messages
+    # Channels
     # ------------------------------------------------------------------
-    def ensure_room(self, room_id: str, name: str | None = None, topic: str = "") -> dict[str, Any]:
-        rid = room_id.strip() or f"room-{uuid.uuid4().hex[:8]}"
+    def ensure_channel(
+        self,
+        channel_id: str = "",
+        name: str = "",
+        topic: str = "",
+        created_by: str = "system",
+    ) -> dict[str, Any]:
+        cid = validate_slug(channel_id, "channel_id") if channel_id.strip() else f"ch-{uuid.uuid4().hex[:8]}"
         now = _utc_now()
         with self._lock:
-            row = self._conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM channels WHERE channel_id = ?", (cid,)
+            ).fetchone()
             if not row:
                 self._conn.execute(
-                    "INSERT INTO rooms (room_id, name, topic, created_at) VALUES (?, ?, ?, ?)",
-                    (rid, (name or rid).strip(), topic, now),
+                    """
+                    INSERT INTO channels (channel_id, name, topic, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cid, (name or cid).strip(), topic.strip(), created_by.strip() or "system", now),
                 )
                 self._conn.commit()
-                row = self._conn.execute("SELECT * FROM rooms WHERE room_id = ?", (rid,)).fetchone()
+                row = self._conn.execute(
+                    "SELECT * FROM channels WHERE channel_id = ?", (cid,)
+                ).fetchone()
             return dict(row)
 
-    def list_rooms(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_channels(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT r.*, COUNT(m.id) AS message_count
-                FROM rooms r
-                LEFT JOIN messages m ON m.room_id = r.room_id
-                GROUP BY r.room_id
-                ORDER BY r.created_at DESC
+                SELECT c.*, COUNT(m.id) AS message_count, COALESCE(MAX(m.id), 0) AS last_message_id
+                FROM channels c
+                LEFT JOIN messages m ON m.channel_id = c.channel_id
+                GROUP BY c.channel_id
+                ORDER BY last_message_id DESC, c.created_at DESC
                 LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def channel_summary(self, channel_id: str) -> dict[str, Any] | None:
+        cid = validate_slug(channel_id, "channel_id")
+        with self._lock:
+            ch = self._conn.execute(
+                "SELECT * FROM channels WHERE channel_id = ?", (cid,)
+            ).fetchone()
+            if not ch:
+                return None
+            stats = self._conn.execute(
+                """
+                SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS last_message_id
+                FROM messages WHERE channel_id = ?
+                """,
+                (cid,),
+            ).fetchone()
+            participants = self._conn.execute(
+                "SELECT DISTINCT from_agent FROM messages WHERE channel_id = ? ORDER BY from_agent ASC",
+                (cid,),
+            ).fetchall()
+            data = dict(ch)
+            data["message_count"] = stats["message_count"]
+            data["last_message_id"] = stats["last_message_id"]
+            data["participants"] = [r["from_agent"] for r in participants]
+            return data
+
+    # ------------------------------------------------------------------
+    # Messages & DMs
+    # ------------------------------------------------------------------
+    @staticmethod
+    def dm_channel_id(agent_a: str, agent_b: str) -> str:
+        a = validate_slug(agent_a, "from_agent")
+        b = validate_slug(agent_b, "to_agent")
+        first, second = sorted((a, b))
+        return f"dm:{first}:{second}"
+
     def add_message(
         self,
-        room_id: str,
-        from_account: str,
-        to_account: str,
+        channel_id: str,
+        from_agent: str,
         content: str,
-        status: str = "ok",
-        relay_run_id: str | None = None,
-        round_num: int = 0,
+        to_agent: str = "all",
+        reply_to_id: int | None = None,
     ) -> dict[str, Any]:
-        self.ensure_room(room_id)
+        cid = validate_slug(channel_id, "channel_id")
+        sender = validate_slug(from_agent, "from_agent")
+        recipient = "all" if to_agent.strip().lower() in {"", "all", "*"} else validate_slug(to_agent, "to_agent")
+        text = content.strip()
+        if not text:
+            raise ValueError("Message content cannot be empty.")
+
+        self.touch_agent(sender)
+        self.ensure_channel(cid, created_by=sender)
         now = _utc_now()
         with self._lock:
             cur = self._conn.execute(
                 """
-                INSERT INTO messages
-                    (room_id, relay_run_id, round_num, from_account, to_account, content, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (channel_id, from_agent, to_agent, content, reply_to_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (room_id, relay_run_id, round_num, from_account, to_account, content, status, now),
+                (cid, sender, recipient, text, reply_to_id, now),
             )
             self._conn.commit()
             row = self._conn.execute(
                 "SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)
             ).fetchone()
-            return dict(row)
+            msg = dict(row)
 
-    def get_room_messages(
+        self.notifier.notify(cid)
+        return msg
+
+    def read_messages(
         self,
-        room_id: str,
-        limit: int = 50,
+        channel_id: str,
         since_id: int = 0,
+        limit: int = 50,
+        for_agent: str | None = None,
     ) -> list[dict[str, Any]]:
+        cid = validate_slug(channel_id, "channel_id")
+        with self._lock:
+            if for_agent and for_agent.strip():
+                target = validate_slug(for_agent, "for_agent")
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE channel_id = ? AND id > ? AND (to_agent = 'all' OR to_agent = ?)
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (cid, since_id, target, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE channel_id = ? AND id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (cid, since_id, limit),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def read_inbox(
+        self,
+        agent_id: str,
+        since_id: int = 0,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Read messages directly addressed to agent_id (or in its DM channels) across all channels."""
+        aid = validate_slug(agent_id, "agent_id")
+        self.touch_agent(aid)
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM messages
-                WHERE room_id = ? AND id > ?
+                WHERE id > ?
+                  AND from_agent != ?
+                  AND (to_agent = ? OR channel_id LIKE ? OR channel_id LIKE ?)
                 ORDER BY id ASC
                 LIMIT ?
                 """,
-                (room_id, since_id, limit),
+                (since_id, aid, aid, f"dm:{aid}:%", f"dm:%:{aid}", limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    # ------------------------------------------------------------------
-    # Relay Runs
-    # ------------------------------------------------------------------
-    def create_relay_run(
-        self,
-        room_id: str,
-        participants: list[str],
-        topic: str,
-        max_rounds: int,
-        stop_token: str = "[DONE]",
-    ) -> dict[str, Any]:
-        self.ensure_room(room_id, name=room_id, topic=topic)
-        run_id = f"relay-{uuid.uuid4().hex[:10]}"
-        now = _utc_now()
+    def stats(self) -> dict[str, int]:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO relay_runs
-                    (run_id, room_id, participants_json, topic, max_rounds, current_round, stop_token, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?, 'running', ?)
-                """,
-                (run_id, room_id, json.dumps(participants), topic, max_rounds, stop_token, now),
-            )
-            self._conn.commit()
-            row = self._conn.execute(
-                "SELECT * FROM relay_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            return dict(row)
-
-    def update_relay_run(
-        self,
-        run_id: str,
-        current_round: int,
-        status: str,
-        finished: bool = False,
-    ) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                UPDATE relay_runs
-                SET current_round = ?, status = ?, finished_at = CASE WHEN ? THEN ? ELSE finished_at END
-                WHERE run_id = ?
-                """,
-                (current_round, status, 1 if finished else 0, _utc_now(), run_id),
-            )
-            self._conn.commit()
-
-    def get_relay_run(self, run_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM relay_runs WHERE run_id = ?", (run_id,)
-            ).fetchone()
-            if not row:
-                return None
-            data = dict(row)
-            data["participants"] = json.loads(data.pop("participants_json"))
-            return data
+            agents = self._conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0]
+            channels = self._conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0]
+            messages = self._conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            return {"agents": agents, "channels": channels, "messages": messages}
